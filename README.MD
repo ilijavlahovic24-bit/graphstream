@@ -146,4 +146,5 @@ All architectural decisions are documented in `docs/adr/`. Key decisions:
 1. [Granite: A distributed engine for scalable path queries over temporal property graphs - Cormode et al., 2021] - related work, distributed temporal graph queries
 2. [Maintaining Knowledge about Temporal Intervals - Allen, 1983] - theoretical foundation for TQL temporal operators
 3. [Computational Geometry: Algorithms and Applications - de Berg et al.] - Augmented Interval Tree (Chapter 10)
-4. [The Rust Programming Language - https://doc.rust-lang.org/book/]
+4. [Basic definitions on temporal graphs - Arnaud Casteigts]
+5. [Incremental Graph Pattern Matching - Gergely Varr´]
