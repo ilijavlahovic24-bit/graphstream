@@ -6,7 +6,7 @@ members = [
     "crates/interval",
     "crates/k8s-operator",
     "crates/metrics",
-    "crates/query",
+    "crates/query", "crates/raft-core",
     "crates/sharding",
     "crates/temporal_graph",
     "crates/tql_parser",
