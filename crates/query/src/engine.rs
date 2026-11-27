@@ -11,9 +11,19 @@ use crate::binding::{Binding, BoundValue, IntervalKey};
 use crate::error::TqlError;
 use crate::result::{QueryResult, ResultCell, Row};
 
+#[cfg(feature = "jit")]
+use crate::jit::{QueryCache, extract_batch, run_kernel};
+
 pub struct QueryEngine {
     graph: Arc<TemporalGraph>,
     epoch: NaiveDateTime,
+    #[cfg(feature = "jit")]
+    jit: Option<JitState>,
+}
+
+#[cfg(feature = "jit")]
+struct JitState {
+    cache: QueryCache,
 }
 
 impl QueryEngine {
@@ -22,7 +32,24 @@ impl QueryEngine {
             .unwrap()
             .and_hms_opt(0, 0, 0)
             .unwrap();
-        Self { graph, epoch }
+        Self {
+            graph,
+            epoch,
+            #[cfg(feature = "jit")]
+            jit: None,
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub fn new_with_jit(graph: Arc<TemporalGraph>) -> Self {
+        let mut e = Self::new(graph);
+        e.jit = Some(JitState { cache: QueryCache::new(1024) });
+        e
+    }
+
+    #[cfg(feature = "jit")]
+    pub fn jit_stats(&self) -> Option<(u64, u64)> {
+        self.jit.as_ref().map(|j| j.cache.stats())
     }
 
     pub fn graph(&self) -> &TemporalGraph { &self.graph }
@@ -123,6 +150,41 @@ impl QueryEngine {
     // ---- WHERE ----------------------------------------------------------
 
     fn eval_where(&self, bindings: Vec<Binding>, w: &WhereClause) -> Result<Vec<Binding>, TqlError> {
+        #[cfg(feature = "jit")]
+        {
+            if let Some(jit) = &self.jit {
+                if let Ok(filtered) = self.eval_where_jit(&bindings, w, jit) {
+                    return Ok(filtered);
+                }
+                // Ako JIT padne (npr. nepodržan tip), tiho prelazi na tree-walk.
+                tracing::debug!("JIT failed for WHERE, falling back to tree-walk");
+            }
+        }
+        self.eval_where_treewalk(bindings, w)
+    }
+
+    #[cfg(feature = "jit")]
+    fn eval_where_jit(
+        &self,
+        bindings: &[Binding],
+        w: &WhereClause,
+        jit: &JitState,
+    ) -> Result<Vec<Binding>, crate::jit::JitError> {
+        let kernel = jit.cache.get_or_compile(w)?;
+        let program = crate::jit::lower::lower_where(w)?;
+
+        let batch = extract_batch(&program.slots, bindings, &self.graph);
+        let mask = run_kernel(&kernel, &batch);
+
+        Ok(bindings
+            .iter()
+            .zip(mask)
+            .filter(|(_, keep)| *keep)
+            .map(|(b, _)| b.clone())
+            .collect())
+    }
+
+    fn eval_where_treewalk(&self, bindings: Vec<Binding>, w: &WhereClause) -> Result<Vec<Binding>, TqlError> {
         let mut out = Vec::with_capacity(bindings.len());
         'outer: for b in bindings {
             for c in &w.conditions {
@@ -190,7 +252,7 @@ impl QueryEngine {
 
         match (v1.as_f64(), v2.as_f64()) {
             (Some(a), Some(z)) => {
-                let rhs = value_as_f64(&ast_value_to_json(&dc.value))?;   // ← konverzija
+                let rhs = value_as_f64(&ast_value_to_json(&dc.value))?;
                 Ok(cmp_f64(z - a, dc.op, rhs))
             }
             _ => {
@@ -211,8 +273,8 @@ impl QueryEngine {
         match pc {
             PropertyCondition::Value { left, op, right } => {
                 let lv = self.lookup_property(b, left)?;
-                let rv = ast_value_to_json(right);       // ← konverzija
-                Ok(compare_value(&lv, *op, &rv))         // ← sada &Value (serde_json)
+                let rv = ast_value_to_json(right);
+                Ok(compare_value(&lv, *op, &rv))
             }
             PropertyCondition::Property { left, op, right } => {
                 let lv = self.lookup_property(b, left)?;
@@ -251,12 +313,10 @@ impl QueryEngine {
                 Some(BoundValue::Node(node_id)) => {
                     let node = self.graph.node(node_id).ok_or(TqlError::UnknownNode(node_id))?;
 
-                    // 1) Eksplicitni property na čvoru (npr. `created`, `start_time`).
                     if let Some(v) = node.properties.get(&pref.property) {
                         return self.value_to_time(v);
                     }
 
-                    // 2) `node.time` — vreme incidentne ivice u istom binding-u.
                     if pref.property == "time" {
                         for bv in b.vars.values() {
                             if let BoundValue::Edge(edge_id, iv) = bv {
@@ -306,8 +366,6 @@ impl QueryEngine {
     }
 
     fn property_value_at(&self, b: &Binding, pref: &PropertyRef, _t: NaiveDateTime) -> Result<Value, TqlError> {
-        // v1: DIFF is evaluated on the already-bound interval (identity), not
-        // re-queried at each t. Documented limitation.
         self.lookup_property(b, pref)
     }
 
@@ -332,7 +390,6 @@ impl QueryEngine {
                 detail: "duration must be positive".into(),
             });
         }
-        // v1: SLIDING step == duration (same as TUMBLING); step parameter is v2.
         let _ = w.kind;
         for b in &mut bindings {
             if let Some(t) = b.time_key {
@@ -378,7 +435,6 @@ impl QueryEngine {
         let has_agg = r.items.iter().any(|i| matches!(i, ReturnItem::Aggregate { .. }));
 
         let rows = if has_agg {
-            // Implicitni GROUP BY na svim non-aggregate kolonama.
             let non_agg_idx: Vec<usize> = r.items.iter().enumerate()
                 .filter(|(_, it)| !matches!(it, ReturnItem::Aggregate { .. }))
                 .map(|(i, _)| i)
@@ -539,7 +595,6 @@ fn value_as_f64(v: &Value) -> Result<f64, TqlError> {
 }
 
 fn compare_value(left: &Value, op: ComparisonOp, right: &Value) -> bool {
-    // Numeric compare when both are numbers; else equality/inequality.
     if let (Some(a), Some(b)) = (left.as_f64().or_else(|| left.as_i64().map(|n| n as f64)),
                                  right.as_f64().or_else(|| right.as_i64().map(|n| n as f64))) {
         return cmp_f64(a, op, b);

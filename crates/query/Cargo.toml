@@ -6,6 +6,17 @@ edition = "2024"
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 serde_json = "1"
+inkwell = { version = "0.5", features = ["llvm18-0"], optional = true }
+llvm-sys = { version = "180", optional = true }
+blake3 = "1.5"
+lru = "0.12"
+thiserror = "1.0"
+
 temporal_graph = { path = "../temporal_graph" }
 tql_parser = { path = "../tql_parser" }
 sharding = { path = "../sharding" }
+tracing = "0.1.44"
+
+[features]
+jit = ["inkwell", "llvm-sys"]
+default = []

@@ -9,7 +9,7 @@ Unlike classical graph databases that store static relationships, GraphStream mo
 
 ### Prerequisites
 - Rust 1.75 or newer
-- Linux or WSL
+- Linux or WSL (For LLVM JIT)
 
 ## Getting Started
 

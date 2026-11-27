@@ -5,6 +5,8 @@ pub mod engine;
 pub mod error;
 pub mod ext;
 pub mod result;
+#[cfg(feature = "jit")]
+mod jit;
 
 pub use distributed::DistributedQueryEngine;
 pub use distributed_planner::TimeRange;
