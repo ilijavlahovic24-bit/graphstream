@@ -1,6 +1,6 @@
 # GraphStream: A Temporal Graph Query Engine with TQL
 
-## Status: Completed
+## Status: Maintained
 
 ## Overview
 GraphStream is a temporal graph query engine written in Rust, focused on expressing and evaluating complex time-evolving relationship patterns. It introduces the Temporal Query Language (TQL) — a declarative query language that combines Cypher-style graph traversal with SQL-style filtering and temporal operators as first-class constructs.
@@ -129,6 +129,14 @@ RETURN parent, SUM(child.energy) AS total_energy
 - Horizontal Pod Autoscaler driven by custom metrics (ingest rate, query latency, watermark lag)
 - Prometheus metric exporter
 - Zero-downtime rolling updates
+
+### v3 - Enterprise Grade (In Development)
+- Raft Consensus algorithm with shard metadata
+- LLVM JIT for Where Clause
+- mTLS between shards and RAFT RPC
+- Jepsen Verification
+- Prestop and rolling strategy for Kubernetes
+
 
 ## Architecture Decisions
 All architectural decisions are documented in `docs/adr/`. Key decisions:
