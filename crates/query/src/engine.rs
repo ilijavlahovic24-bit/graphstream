@@ -52,6 +52,12 @@ impl QueryEngine {
         self.jit.as_ref().map(|j| j.cache.stats())
     }
 
+    /// Broj uspešno kompajliranih i keširanih kernela.
+    #[cfg(feature = "jit")]
+    pub fn jit_compiled(&self) -> Option<u64> {
+        self.jit.as_ref().map(|j| j.cache.compiled())
+    }
+
     pub fn graph(&self) -> &TemporalGraph { &self.graph }
 
     // ---- entry point ----------------------------------------------------
@@ -153,11 +159,13 @@ impl QueryEngine {
         #[cfg(feature = "jit")]
         {
             if let Some(jit) = &self.jit {
-                if let Ok(filtered) = self.eval_where_jit(&bindings, w, jit) {
-                    return Ok(filtered);
+                match self.eval_where_jit(&bindings, w, jit) {
+                    Ok(filtered) => return Ok(filtered),
+                    Err(e) => {
+                        // Ako JIT padne (npr. nepodržan tip), prelazi na tree-walk.
+                        tracing::debug!("JIT failed for WHERE, falling back to tree-walk: {e}");
+                    }
                 }
-                // Ako JIT padne (npr. nepodržan tip), tiho prelazi na tree-walk.
-                tracing::debug!("JIT failed for WHERE, falling back to tree-walk");
             }
         }
         self.eval_where_treewalk(bindings, w)

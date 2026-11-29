@@ -1,5 +1,4 @@
 use inkwell::context::Context;
-use inkwell::execution_engine::JitFunction;
 use inkwell::values::BasicValueEnum;
 use inkwell::OptimizationLevel;
 use tql_parser::ast::ComparisonOp;
@@ -69,11 +68,14 @@ impl JitCompiler {
         let body_block = self.context.append_basic_block(function, "body");
         let exit_block = self.context.append_basic_block(function, "exit");
 
+        // entry -> loop
+        builder.build_unconditional_branch(loop_block).map_err(|e| CodegenError::Llvm(e.to_string()))?;
+
+        // FIX: phi mora da bude u `loop` bloku (ima dva prethodnika: entry i body),
+        // a ne u `entry` bloku koji nema prethodnika.
+        builder.position_at_end(loop_block);
         let i_phi = builder.build_phi(usize_ty, "i").map_err(|e| CodegenError::Llvm(e.to_string()))?;
         i_phi.add_incoming(&[(&usize_ty.const_zero(), entry)]);
-
-        builder.build_unconditional_branch(loop_block).map_err(|e| CodegenError::Llvm(e.to_string()))?;
-        builder.position_at_end(loop_block);
 
         let i_val = i_phi.as_basic_value().into_int_value();
         let cond = builder.build_int_compare(inkwell::IntPredicate::ULT, i_val, n_val, "cond")
@@ -104,6 +106,7 @@ impl JitCompiler {
                         .map_err(|e| CodegenError::Llvm(e.to_string()))?;
                     let b = builder.build_load(u8_ty, val_ptr, "b").map_err(|e| CodegenError::Llvm(e.to_string()))?;
                     let zero = u8_ty.const_zero();
+                    // Rezultat je i1 (bool registar je uvek i1).
                     let bool_val = builder.build_int_compare(inkwell::IntPredicate::NE, b.into_int_value(), zero, "b_bool")
                         .map_err(|e| CodegenError::Llvm(e.to_string()))?;
                     regs[*dst as usize] = Some(bool_val.into());
@@ -117,7 +120,9 @@ impl JitCompiler {
                 }
                 Inst::CmpBoolConst { dst, src, constant, op } => {
                     let lhs = regs[*src as usize].unwrap().into_int_value();
-                    let rhs = u8_ty.const_int(*constant as u64, false);
+                    // FIX: lhs je i1 (iz LoadBool), pa konstanta mora da bude istog tipa,
+                    // a ne i8, inače je poređenje nevalidno.
+                    let rhs = lhs.get_type().const_int(*constant as u64, false);
                     let pred = bool_pred(*op);
                     let cmp = builder.build_int_compare(pred, lhs, rhs, "b_cmp").map_err(|e| CodegenError::Llvm(e.to_string()))?;
                     regs[*dst as usize] = Some(cmp.into());
@@ -148,6 +153,7 @@ impl JitCompiler {
             }
         }
 
+        // body ima samo jedan blok, pa je back-edge iz body_block.
         let one = usize_ty.const_int(1, false);
         let next_i = builder.build_int_add(i_val, one, "next_i").map_err(|e| CodegenError::Llvm(e.to_string()))?;
         i_phi.add_incoming(&[(&next_i, body_block)]);
@@ -161,16 +167,15 @@ impl JitCompiler {
         let engine = module.create_jit_execution_engine(OptimizationLevel::Aggressive)
             .map_err(|e| CodegenError::Llvm(e.to_string()))?;
 
-        let jit_func = unsafe {
-            engine.get_function::<KernelFn>("tql_where_kernel")
-                .map_err(|e| CodegenError::Llvm(e.to_string()))?
-        };
+        // FIX: umesto transmute_copy nad JitFunction (raspored polja nije garantovan),
+        // uzimamo adresu funkcije direktno.
+        let addr = engine
+            .get_function_address("tql_where_kernel")
+            .map_err(|e| CodegenError::Llvm(e.to_string()))?;
+        let func: KernelFn = unsafe { std::mem::transmute::<usize, KernelFn>(addr) };
 
-        // Bezbedno izvlačimo sirovi pokazivač na funkciju.
-        // Znamo da je `function` prvo polje u JitFunction strukturi.
-        let func: KernelFn = unsafe { std::mem::transmute_copy(&jit_func) };
-
-        // "Zaboravljamo" engine da se JIT kod ne bi oslobodio iz memorije
+        // "Zaboravljamo" engine da se JIT kod ne bi oslobodio iz memorije.
+        // NAPOMENA: ovo curi memoriju po kernelu, ali je keš ograničen na 1024 unosa.
         std::mem::forget(engine);
 
         Ok(CompiledKernel { func, n_f64: program.n_f64_slots(), n_bool: program.n_bool_slots() })

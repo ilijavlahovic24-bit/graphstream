@@ -27,22 +27,28 @@ impl Ctx {
 
     fn slot_for_f64(&mut self, pref: &PropertyRef) -> Result<u16, LowerError> {
         let def = SlotDef::F64 { binding: pref.binding.clone(), property: pref.property.clone() };
-        if let Some(idx) = self.slots.iter().position(|s| s == &def) { return Ok(idx as u16); }
-        if self.slots.iter().filter(|s| matches!(s, SlotDef::F64 { .. })).count() >= MAX_F64_SLOTS {
-            return Err(LowerError::TooManySlots);
+        // Indeks se računa unutar f64 slotova, ne u celoj listi `slots`.
+        let mut idx: u16 = 0;
+        for s in &self.slots {
+            if s == &def { return Ok(idx); }
+            if matches!(s, SlotDef::F64 { .. }) { idx += 1; }
         }
+        if idx as usize >= MAX_F64_SLOTS { return Err(LowerError::TooManySlots); }
         self.slots.push(def);
-        Ok((self.slots.len() - 1) as u16)
+        Ok(idx)
     }
 
     fn slot_for_bool(&mut self, pref: &PropertyRef) -> Result<u16, LowerError> {
         let def = SlotDef::Bool { binding: pref.binding.clone(), property: pref.property.clone() };
-        if let Some(idx) = self.slots.iter().position(|s| s == &def) { return Ok(idx as u16); }
-        if self.slots.iter().filter(|s| matches!(s, SlotDef::Bool { .. })).count() >= MAX_BOOL_SLOTS {
-            return Err(LowerError::TooManySlots);
+        // Indeks se računa unutar bool slotova.
+        let mut idx: u16 = 0;
+        for s in &self.slots {
+            if s == &def { return Ok(idx); }
+            if matches!(s, SlotDef::Bool { .. }) { idx += 1; }
         }
+        if idx as usize >= MAX_BOOL_SLOTS { return Err(LowerError::TooManySlots); }
         self.slots.push(def);
-        Ok((self.slots.len() - 1) as u16)
+        Ok(idx)
     }
 }
 
