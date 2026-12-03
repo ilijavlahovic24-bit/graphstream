@@ -130,7 +130,7 @@ RETURN parent, SUM(child.energy) AS total_energy
 - Prometheus metric exporter
 - Zero-downtime rolling updates
 
-### v3 - Enterprise Grade (In Development)
+### v4 - Enterprise Grade (In Development)
 - Raft Consensus algorithm with shard metadata
 - LLVM JIT for Where Clause
 - mTLS between shards and RAFT RPC

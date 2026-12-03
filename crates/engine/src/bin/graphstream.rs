@@ -9,7 +9,8 @@ use tracing_subscriber::EnvFilter;
 use engine::repl::Repl;
 use engine::Server;
 use query::{DistributedQueryEngine, QueryEngine};
-use sharding::ShardCluster;
+use sharding::{ShardCluster, metadata_client::MetadataClient, metadata_state_machine::MetadataStateMachine};
+use raft_core::{RaftNode, NodeState};
 use temporal_graph::TemporalGraph;
 use visualization::{ControlAction, Mode, Sampler};
 
@@ -265,6 +266,16 @@ async fn run_shard(
         chrono::Utc::now().naive_utc(),
     )?));
 
+    // Inicijalizacija in-memory Raft čvora za metadata (Faza 3)
+    let mut raft_node = RaftNode::new(1, vec![]);
+    raft_node.state = NodeState::Leader;
+    raft_node.current_term = 1;
+    raft_node.state_machine = Some(Box::new(MetadataStateMachine::default()));
+
+    let metadata_client = Arc::new(MetadataClient::new(
+        Arc::new(tokio::sync::Mutex::new(raft_node))
+    ));
+
     // Metrics server.
     {
         let c = cluster.clone();
@@ -279,9 +290,10 @@ async fn run_shard(
     // Query server.
     {
         let c = cluster.clone();
+        let m = metadata_client.clone();
         let addr = format!("0.0.0.0:{query_port}");
         tokio::spawn(async move {
-            if let Err(e) = run_shard_query_server(&addr, c).await {
+            if let Err(e) = run_shard_query_server(&addr, c, m).await {
                 tracing::error!("query server error: {e}");
             }
         });
@@ -308,6 +320,7 @@ async fn run_shard(
 async fn run_shard_query_server(
     addr: &str,
     cluster: Arc<tokio::sync::RwLock<ShardCluster>>,
+    metadata: Arc<MetadataClient>,
 ) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -324,6 +337,7 @@ async fn run_shard_query_server(
             }
         };
         let c = cluster.clone();
+        let m = metadata.clone();
         tokio::spawn(async move {
             let (reader, mut writer) = stream.into_split();
             let mut reader = BufReader::new(reader);
@@ -357,8 +371,8 @@ async fn run_shard_query_server(
                     let snapshot = guard.clone();
                     drop(guard);
 
-                    let engine = DistributedQueryEngine::new(Arc::new(snapshot));
-                    match engine.query(tql) {
+                    let engine = DistributedQueryEngine::new(m.clone(), Arc::new(snapshot));
+                    match engine.query(tql).await { // <-- DODATO .await
                         Ok(res) => serde_json::json!({
                             "ok": true,
                             "columns": res.columns,

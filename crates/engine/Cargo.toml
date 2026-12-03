@@ -10,6 +10,7 @@ tql_parser = { path = "../tql_parser" }
 sharding = { path = "../sharding" }
 visualization = { path = "../visualization" }
 metrics = { path = "../metrics" }
+raft-core = { path = "../raft-core" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

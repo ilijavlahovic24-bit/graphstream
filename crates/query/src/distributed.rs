@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use temporal_graph::TemporalGraph;
 use sharding::{ShardCluster, TimeWindowShard};
+use sharding::metadata_client::{MetadataClient, MetadataError};
+use sharding::metadata_state_machine::ShardStatus;
 
 use crate::distributed_planner::extract_time_range;
 use crate::engine::QueryEngine;
@@ -9,88 +11,141 @@ use crate::error::TqlError;
 use crate::result::{QueryResult, Row};
 use tql_parser::ast::Query;
 
-/// Distributed query engine: routes a TQL query across time-windowed
-/// shards, executes it locally on each relevant shard, and merges results.
-///
-/// ## Known limitations (v2)
-///
-/// * **Cross-shard graph patterns are not supported.** A path that starts
-///   in shard 0 and continues in shard 1 will not be matched. The
-///   mitigation is to choose a shard duration longer than the longest
-///   pattern window (e.g. 1 hour for the 30-minute lateral-movement
-///   use case).
-/// * **`AVG` over the merged result is not the global average** (mean of
-///   means). `SUM`, `COUNT`, `MIN`, `MAX` merge correctly. v3 will
-///   introduce mergeable aggregate state.
-/// * **No cross-shard snapshot isolation.** Each shard is read at whatever
-///   consistent state it currently holds; different shards may be at
-///   different watermarks.
-///
-/// See `docs/adr/ADR-008-distributed-execution-and-deployment-plan.md`.
+#[derive(Debug, thiserror::Error)]
+pub enum DistributedError {
+    #[error("metadata unavailable: {reason}")]
+    MetadataUnavailable { reason: String },
+
+    #[error("no shards available for time range: {reason}")]
+    NoShardsAvailable { reason: String },
+
+    #[error("not the metadata leader — retry on leader")]
+    RetryOnLeader,
+
+    #[error("internal: {0}")]
+    Internal(String),
+
+    #[error("query error: {0}")]
+    Query(#[from] TqlError),
+
+    #[error("partial failure: {succeeded} shards succeeded, {failed:?} failed")]
+    PartialFailure {
+        succeeded: usize,
+        failed: Vec<(u64, TqlError)>,
+    },
+}
+
 pub struct DistributedQueryEngine {
+    metadata: Arc<MetadataClient>,
     cluster: Arc<ShardCluster>,
 }
 
 impl DistributedQueryEngine {
-    pub fn new(cluster: Arc<ShardCluster>) -> Self {
-        Self { cluster }
+    pub fn new(metadata: Arc<MetadataClient>, cluster: Arc<ShardCluster>) -> Self {
+        Self { metadata, cluster }
     }
 
     pub fn cluster(&self) -> &ShardCluster {
         &self.cluster
     }
 
-    /// Parse and execute a TQL query against the cluster.
-    pub fn query(&self, tql: &str) -> Result<QueryResult, TqlError> {
-        let ast = tql_parser::parse(tql)?;
-        self.execute(&ast)
+    pub async fn query(&self, tql: &str) -> Result<QueryResult, DistributedError> {
+        let ast = tql_parser::parse(tql)
+            .map_err(|e| DistributedError::Query(TqlError::from(e)))?;
+        self.execute(&ast).await
     }
 
-    /// Execute a pre-parsed query.
-    pub fn execute(&self, q: &Query) -> Result<QueryResult, TqlError> {
-        let shards = self.plan(q);
+    pub async fn execute(&self, q: &Query) -> Result<QueryResult, DistributedError> {
+        let shard_ids = self.plan(q).await?;
 
-        // Execute per-shard and merge.
         let mut merged = QueryResult { columns: Vec::new(), rows: Vec::new() };
+        let mut failed_shards = Vec::new();
+        let mut succeeded_count = 0;
 
-        for shard in shards {
-            let local = self.run_on_shard(shard, q)?;
-            merge_into(&mut merged, local);
+        for shard_id in shard_ids {
+            // POPRAVLJENO: Castujemo s.id u u64 jer TimeWindowShard.id verovatno koristi u32
+            match self.cluster.shards().find(|s| s.id as u64 == shard_id) {
+                Some(shard) => {
+                    match self.run_on_shard(shard, q) {
+                        Ok(local) => {
+                            merge_into(&mut merged, local);
+                            succeeded_count += 1;
+                        }
+                        Err(e) => {
+                            failed_shards.push((shard_id, e));
+                        }
+                    }
+                }
+                None => {
+                    failed_shards.push((shard_id, TqlError::TypeMismatch {
+                        context: "distributed execution".into(),
+                        detail: format!("shard {} is in metadata but not in local cluster", shard_id),
+                    }));
+                }
+            }
+        }
+
+        if !failed_shards.is_empty() {
+            return Err(DistributedError::PartialFailure {
+                succeeded: succeeded_count,
+                failed: failed_shards,
+            });
         }
 
         Ok(merged)
     }
 
-    /// Determine which shards participate in this query.
-    fn plan<'a>(&'a self, q: &Query) -> Vec<&'a TimeWindowShard> {
+    async fn plan(&self, q: &Query) -> Result<Vec<u64>, DistributedError> {
         let range = extract_time_range(q.where_clause.as_ref());
+
+        let shard_map = self.metadata.read_consistent().await.map_err(|e| match e {
+            MetadataError::NotLeader => DistributedError::RetryOnLeader,
+            MetadataError::NoQuorum => DistributedError::MetadataUnavailable {
+                reason: "no quorum in metadata Raft group".into(),
+            },
+            _ => DistributedError::Internal(e.to_string()),
+        })?;
+
+        let mut target_ids = Vec::new();
+
         if range.is_unbounded() {
-            let mut all: Vec<&TimeWindowShard> = self.cluster.shards().collect();
-            all.sort_by_key(|s| s.id);
-            all
+            for (&id, info) in shard_map.iter() {
+                if info.status == ShardStatus::Up {
+                    target_ids.push(id);
+                }
+            }
         } else {
             let from = range.from.unwrap();
-            let to   = range.to.unwrap_or(from);
-            let mut selected = self.cluster.shards_overlapping(from, to);
-            selected.sort_by_key(|s| s.id);
-            selected
+            let to = range.to.unwrap_or(from);
+            let from_ms = from.and_utc().timestamp_millis();
+            let to_ms = to.and_utc().timestamp_millis();
+
+            for (&id, info) in shard_map.iter() {
+                if info.status == ShardStatus::Up
+                    && ranges_overlap(info.time_range, (from_ms, to_ms))
+                {
+                    target_ids.push(id);
+                }
+            }
         }
+
+        if target_ids.is_empty() {
+            return Err(DistributedError::NoShardsAvailable {
+                reason: "all shards covering this range are Draining/Down/Recovering or no shards exist".into(),
+            });
+        }
+
+        target_ids.sort();
+        Ok(target_ids)
     }
 
-    /// Execute the query against one shard's local graph.
-    fn run_on_shard(
-        &self,
-        shard: &TimeWindowShard,
-        q: &Query,
-    ) -> Result<QueryResult, TqlError> {
+    fn run_on_shard(&self, shard: &TimeWindowShard, q: &Query) -> Result<QueryResult, TqlError> {
         let graph: Arc<TemporalGraph> = Arc::new(shard.graph().clone());
         let engine = QueryEngine::new(graph);
         engine.execute(q)
     }
 }
 
-/// Merge `src` into `dst`. The first non-empty source fixes the column set;
-/// subsequent sources must agree on column names.
 fn merge_into(dst: &mut QueryResult, src: QueryResult) {
     if src.rows.is_empty() && src.columns.is_empty() {
         return;
@@ -98,9 +153,11 @@ fn merge_into(dst: &mut QueryResult, src: QueryResult) {
     if dst.columns.is_empty() {
         dst.columns = src.columns;
     }
-    // For v2, we trust that every shard returns the same schema. If this
-    // becomes an issue, the engine can validate schema equality here.
     dst.rows.extend(src.rows);
+}
+
+fn ranges_overlap(a: (i64, i64), b: (i64, i64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
 }
 
 #[cfg(test)]
@@ -110,6 +167,10 @@ mod tests {
 
     use chrono::{Duration, NaiveDate, NaiveDateTime};
     use serde_json::Value;
+
+    // POPRAVLJENO: Uvozimo raft_core unutar test modula
+    use raft_core::{RaftNode, NodeState};
+    use sharding::metadata_state_machine::{MetadataCommand, MetadataStateMachine};
 
     fn t(secs: i64) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2024, 1, 1)
@@ -123,71 +184,93 @@ mod tests {
         HashMap::new()
     }
 
-    fn cluster_with_two_shards() -> Arc<ShardCluster> {
-        // Origin is 2024-01-01 00:00:00 UTC. Shards cover 60-second windows
-        // starting from this point.
+    async fn setup_metadata(shards: Vec<(u64, (i64, i64))>) -> Arc<MetadataClient> {
+        let mut node = RaftNode::new(1, vec![]);
+        node.state = NodeState::Leader;
+        node.current_term = 1;
+        node.state_machine = Some(Box::new(MetadataStateMachine::default()));
+
+        let raft = Arc::new(tokio::sync::Mutex::new(node));
+        let client = MetadataClient::new(raft.clone());
+
+        for (id, range) in shards {
+            let cmd = MetadataCommand::RegisterShard { shard_id: id, time_range: range };
+            let bytes = bincode::serialize(&cmd).unwrap();
+            // POPRAVLJENO: propose vraća Option<u64>, dodajemo let _ =
+            let _ = raft.lock().await.propose(bytes);
+        }
+
+        Arc::new(client)
+    }
+
+    async fn cluster_with_two_shards() -> (Arc<ShardCluster>, Arc<MetadataClient>) {
         let mut c = ShardCluster::new(
             Duration::seconds(60),
             Duration::seconds(0),
             t(0),
-        )
-            .unwrap();
+        ).unwrap();
 
-        // Shard 0 [t(0), t(60)): hosts at t=10s and t=20s.
         c.ingest_node(t(10), "Host", props()).unwrap();
         c.ingest_node(t(20), "Host", props()).unwrap();
-
-        // Shard 1 [t(60), t(120)): hosts at t=90s and t=100s.
         c.ingest_node(t(90), "Host", props()).unwrap();
         c.ingest_node(t(100), "Host", props()).unwrap();
 
-        Arc::new(c)
+        let start_ms = t(0).and_utc().timestamp_millis();
+        let end_ms = t(120).and_utc().timestamp_millis();
+        let mid_ms = t(60).and_utc().timestamp_millis();
+
+        let meta = setup_metadata(vec![
+            (0, (start_ms, mid_ms)),
+            (1, (mid_ms, end_ms)),
+        ]).await;
+
+        (Arc::new(c), meta)
     }
 
-    #[test]
-    fn match_all_hosts_spans_both_shards() {
-        let cluster = cluster_with_two_shards();
-        let engine = DistributedQueryEngine::new(cluster);
-        let res = engine.query("MATCH (a:Host) RETURN a").unwrap();
+    #[tokio::test]
+    async fn match_all_hosts_spans_both_shards() {
+        let (cluster, meta) = cluster_with_two_shards().await;
+        let engine = DistributedQueryEngine::new(meta, cluster);
+        let res = engine.query("MATCH (a:Host) RETURN a").await.unwrap();
         assert_eq!(res.rows.len(), 4);
     }
 
-    #[test]
-    fn empty_cluster_returns_empty_result() {
+    #[tokio::test]
+    async fn empty_cluster_returns_explicit_error() {
         let cluster = Arc::new(
             ShardCluster::new(Duration::seconds(60), Duration::seconds(0), t(0)).unwrap()
         );
-        let engine = DistributedQueryEngine::new(cluster);
-        let res = engine.query("MATCH (a:Host) RETURN a").unwrap();
-        assert!(res.rows.is_empty());
-        assert!(res.columns.is_empty());
+        let meta = setup_metadata(vec![]).await;
+        let engine = DistributedQueryEngine::new(meta, cluster);
+
+        let res = engine.query("MATCH (a:Host) RETURN a").await;
+
+        assert!(matches!(res, Err(DistributedError::NoShardsAvailable { .. })));
     }
 
-    #[test]
-    fn planner_selects_only_relevant_shards() {
-        let cluster = cluster_with_two_shards();
-        let engine = DistributedQueryEngine::new(cluster);
+    #[tokio::test]
+    async fn planner_selects_only_relevant_shards() {
+        let (cluster, meta) = cluster_with_two_shards().await;
+        let engine = DistributedQueryEngine::new(meta, cluster);
 
-        // 2024-01-01 00:00:00 UTC = 1704067200 s since epoch.
-        // Query range 15–25 s after that falls inside shard 0's [0, 60) window.
         let q = tql_parser::parse(
             "MATCH (a:Host) \
              WHERE a.created BETWEEN 1704067215000, 1704067225000 \
              RETURN a",
-        )
-            .unwrap();
-        let shards = engine.plan(&q);
-        assert_eq!(shards.len(), 1, "expected only shard 0 to participate");
-        assert_eq!(shards[0].id, 0);
+        ).unwrap();
+
+        let shard_ids = engine.plan(&q).await.unwrap();
+        assert_eq!(shard_ids.len(), 1, "expected only shard 0 to participate");
+        assert_eq!(shard_ids[0], 0);
     }
 
-    #[test]
-    fn planner_returns_all_shards_when_unbounded() {
-        let cluster = cluster_with_two_shards();
-        let engine = DistributedQueryEngine::new(cluster);
+    #[tokio::test]
+    async fn planner_returns_all_shards_when_unbounded() {
+        let (cluster, meta) = cluster_with_two_shards().await;
+        let engine = DistributedQueryEngine::new(meta, cluster);
 
         let q = tql_parser::parse("MATCH (a:Host) RETURN a").unwrap();
-        let shards = engine.plan(&q);
-        assert_eq!(shards.len(), 2);
+        let shard_ids = engine.plan(&q).await.unwrap();
+        assert_eq!(shard_ids.len(), 2);
     }
 }
