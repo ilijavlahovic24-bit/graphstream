@@ -1,4 +1,3 @@
-use crate::ConsensusError;
 use crate::log::LogEntry;
 use crate::rpc::{AppendEntries, AppendEntriesReply};
 use crate::state::{NodeState, OutgoingMessage, RaftNode};
@@ -103,6 +102,23 @@ impl RaftNode {
             let matched = next.saturating_sub(1);
             self.match_index.insert(from, matched);
             self.advance_commit_index();
+
+            // Read-index quorum check
+            if self.state == NodeState::Leader {
+                let mut replicated = 1; // self
+                for &peer in &self.peers {
+                    if self.match_index.get(&peer).copied().unwrap_or(0) >= self.commit_index {
+                        replicated += 1;
+                    }
+                }
+                if replicated >= self.majority() {
+                    let commit = self.commit_index;
+                    let pending = std::mem::take(&mut self.pending_reads);
+                    for tx in pending {
+                        let _ = tx.send(Ok(commit));
+                    }
+                }
+            }
         } else {
             let prev = self.next_index.get(&from).copied().unwrap_or(1);
 
@@ -232,7 +248,7 @@ impl RaftNode {
             let command = entry.command.clone();
             let term = entry.term;
 
-            let result: Result<(), ConsensusError> = match self.state_machine.as_mut() {
+            let result = match self.state_machine.as_mut() {
                 Some(sm) => sm.apply(&command).map(|_| ()),
                 None => Ok(()),
             };
@@ -320,8 +336,8 @@ mod tests {
     fn follower_truncates_conflicting_entries() {
         let mut f = RaftNode::new(2, vec![1, 3]);
 
-        f.log.append(LogEntry { term: 1, index: 0, command: vec![1] });
-        f.log.append(LogEntry { term: 1, index: 0, command: vec![2] });
+        f.log.append(LogEntry { term: 1, index: 1, command: vec![1] });
+        f.log.append(LogEntry { term: 1, index: 2, command: vec![2] });
         assert_eq!(f.log.last_index(), 2);
 
         let req = AppendEntries {
