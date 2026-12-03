@@ -19,6 +19,8 @@ pub mod cluster;
 pub mod error;
 pub mod shard;
 pub mod watermark;
+mod metadata_state_machine;
+mod metadata_client;
 
 pub use cluster::ShardCluster;
 pub use error::ShardError;
