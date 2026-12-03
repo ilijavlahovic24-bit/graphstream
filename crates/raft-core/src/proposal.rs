@@ -61,4 +61,25 @@ impl RaftNode {
             let _ = tx.send(Err(ConsensusError::Apply(reason.to_string())));
         }
     }
+    pub fn read_index(&mut self) -> Result<oneshot::Receiver<Result<u64, ConsensusError>>, ConsensusError> {
+        if self.state != NodeState::Leader {
+            return Err(ConsensusError::NotLeader);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        self.pending_reads.push(tx);
+        let target = self.commit_index;
+
+        if self.peers.is_empty() {
+            if let Some(tx) = self.pending_reads.pop() {
+                let _ = tx.send(Ok(target));
+            }
+        } else {
+            for &peer in &self.peers.clone() {
+                self.replicate_to(peer);
+            }
+        }
+
+        Ok(rx)
+    }
 }
