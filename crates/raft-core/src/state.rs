@@ -20,8 +20,6 @@ pub enum NodeState {
     Leader,
 }
 
-/// Message that a `RaftNode` wants to send to a peer.
-/// The driver loop in `network::server` turns these into TCP packets.
 #[derive(Debug, Clone)]
 pub enum OutgoingMessage {
     RequestVote { to: u64, req: RequestVote },
@@ -36,8 +34,6 @@ pub struct RaftNode {
     pub current_term: u64,
     pub voted_for: Option<u64>,
 
-    /// Best-known current leader. Set when we become leader or observe
-    /// an AppendEntries from someone else. Reset on step_down.
     pub current_leader: Option<u64>,
 
     pub log: RaftLog,
@@ -52,22 +48,16 @@ pub struct RaftNode {
     pub election_deadline: Instant,
     pub last_heartbeat: Instant,
 
-    /// Optional state machine that receives committed commands.
     pub state_machine: Option<Box<dyn StateMachine>>,
 
-    /// Pending client proposals waiting for commit.
-    /// Key is the log index, value is the channel to signal on commit.
     pub(crate) pending_proposals: HashMap<u64, oneshot::Sender<Result<(), ConsensusError>>>,
+    pub(crate) pending_reads: Vec<oneshot::Sender<Result<u64, ConsensusError>>>,
 
-    /// Durable WAL. `None` in tests and in single-shot nodes.
     persistence: Option<RaftPersistence>,
-
-    /// Messages queued for the driver loop to send.
     outbox: Vec<OutgoingMessage>,
 }
 
 impl RaftNode {
-    /// Construct an in-memory node with no WAL and no state machine.
     pub fn new(id: u64, peers: Vec<u64>) -> Self {
         let now = Instant::now();
         Self {
@@ -87,12 +77,12 @@ impl RaftNode {
             last_heartbeat: now,
             state_machine: None,
             pending_proposals: HashMap::new(),
+            pending_reads: Vec::new(),
             persistence: None,
             outbox: Vec::new(),
         }
     }
 
-    /// Construct a node with a durable WAL.
     pub fn with_persistence(
         id: u64,
         peers: Vec<u64>,
@@ -114,7 +104,6 @@ impl RaftNode {
         Ok(node)
     }
 
-    /// Construct a node with a state machine and a durable WAL.
     pub fn with_state_machine(
         id: u64,
         peers: Vec<u64>,
@@ -126,7 +115,10 @@ impl RaftNode {
         Ok(node)
     }
 
-    /// Apply WAL records in order to reconstruct the state.
+    pub fn state_machine(&self) -> Option<&dyn StateMachine> {
+        self.state_machine.as_deref()
+    }
+
     fn replay(&mut self, records: Vec<RaftRecord>) {
         for record in records {
             match record {
@@ -218,10 +210,6 @@ impl RaftNode {
         self.last_applied
     }
 
-  
-
-    /// If `term` is higher than our current, adopt it, step down, and
-    /// persist the new hard state.
     pub(crate) fn observe_term(&mut self, term: u64) -> bool {
         if term > self.current_term {
             self.step_down(term);
@@ -231,26 +219,23 @@ impl RaftNode {
         }
     }
 
-    /// Step down to Follower in `term`, fail pending proposals,
-    /// reset the election timer, and persist hard state.
-    ///
-    /// The election timer reset is critical: without it, two nodes that
-    /// observe each other's higher term will immediately restart their
-    /// own elections and ping-pong forever (split vote).
     pub(crate) fn step_down(&mut self, term: u64) {
         self.current_term = term;
         self.voted_for = None;
         self.state = NodeState::Follower;
         self.current_leader = None;
         self.fail_all_proposals("leadership lost");
+        for tx in self.pending_reads.drain(..) {
+            let _ = tx.send(Err(ConsensusError::NotLeader));
+        }
         self.election_deadline = reset_election_deadline_for(self.id);
         self.persist_hard_state();
     }
+
     pub fn force_election_timeout(&mut self) {
         self.election_deadline = std::time::Instant::now();
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
