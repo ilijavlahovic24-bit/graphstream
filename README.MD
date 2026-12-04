@@ -133,7 +133,6 @@ RETURN parent, SUM(child.energy) AS total_energy
 ### v4 - Enterprise Grade (In Development)
 - Raft Consensus algorithm with shard metadata
 - LLVM JIT for Where Clause
-- mTLS between shards and RAFT RPC
 - Jepsen Verification
 - Prestop and rolling strategy for Kubernetes
 
